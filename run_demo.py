@@ -58,6 +58,7 @@ def run() -> DemoMetrics:
     roll_errors: List[float] = []
 
     for frame_count, frame in enumerate(simulator.generate(), start=1):
+        baseline = reconstructor.process_baseline(frame.observations, camera)
         reconstructed = reconstructor.process(frame.observations, camera, frame.ego_state)
         est_pitch, est_roll = reconstructor.dynamic_extrinsic
         pitch_errors.append(abs(est_pitch - frame.dynamic_extrinsic[0]))
@@ -70,7 +71,17 @@ def run() -> DemoMetrics:
         total_reconstructed += len(reconstructed)
 
         if frame_count % 20 == 0:
-            gif_frames.append(render_frame(frame.ego_state, frame.truth_lanes, reconstructed, frame_count))
+            gif_frames.append(
+                render_frame(
+                    camera,
+                    frame.ego_state,
+                    frame.observations,
+                    frame.truth_lanes,
+                    baseline,
+                    reconstructed,
+                    frame_count,
+                )
+            )
 
     output_path = "output/lane_reconstruction.gif"
     save_gif(gif_frames, output_path)

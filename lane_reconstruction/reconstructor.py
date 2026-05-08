@@ -87,6 +87,32 @@ class LaneReconstructor:
         self._history_fusion.add_current_points(ego_state, current_points)
         return lanes
 
+    def process_baseline(
+        self,
+        observations: Iterable[LaneObservation],
+        camera: CameraModel,
+    ) -> List[Lane3DParameters]:
+        """仅用于对比可视化的优化前结果，不更新任何滤波状态。"""
+
+        lanes: List[Lane3DParameters] = []
+        for obs in observations:
+            points = camera.back_project_to_ground(obs.uv_points)
+            points = self._filter_points(points)
+            if len(points) < self.min_points:
+                continue
+            coeffs, fit_error = self._fit_cubic(points)
+            quality = self._score_quality(points, fit_error)
+            lanes.append(
+                Lane3DParameters(
+                    lane_id=obs.lane_id,
+                    coeffs=coeffs,
+                    quality=quality,
+                    x_range=(float(np.min(points[:, 0])), float(np.max(points[:, 0]))),
+                    point_count=len(points),
+                )
+            )
+        return lanes
+
     def _filter_points(self, points: np.ndarray) -> np.ndarray:
         """保留车前有效地面点，并去掉明显离群点。"""
 
