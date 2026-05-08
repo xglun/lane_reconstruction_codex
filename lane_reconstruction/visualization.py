@@ -105,9 +105,8 @@ def _draw_bev(
             alpha=0.30,
         )
 
-    x = np.linspace(3.0, 85.0, 140)
-    _plot_lanes(ax, baseline, x, linestyle=":", linewidth=1.8, alpha=0.48, label_suffix="before")
-    _plot_lanes(ax, reconstructed, x, linestyle="-", linewidth=2.5, alpha=0.96, label_suffix="after")
+    _plot_lanes(ax, baseline, linestyle=":", linewidth=1.8, alpha=0.48, label_suffix="before")
+    _plot_lanes(ax, reconstructed, linestyle="-", linewidth=2.5, alpha=0.96, label_suffix="after")
 
     ax.set_xlim(-8.5, 8.5)
     ax.set_ylim(0.0, 90.0)
@@ -121,13 +120,14 @@ def _draw_bev(
 def _plot_lanes(
     ax,
     lanes: List[Lane3DParameters],
-    x: np.ndarray,
     linestyle: str,
     linewidth: float,
     alpha: float,
     label_suffix: str,
 ) -> None:
     for lane in lanes:
+        x_end = min(82.0, max(12.0, lane.x_range[1]))
+        x = np.linspace(max(3.0, lane.x_range[0]), x_end, 120)
         y = _eval_curve(lane.coeffs, x)
         label = f"{lane.lane_id} {label_suffix}"
         ax.plot(

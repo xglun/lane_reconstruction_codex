@@ -21,11 +21,10 @@ class CubicKalmanFilter:
         """使用观测曲线参数更新滤波状态。"""
 
         innovation = measurement - self.coeffs
-        innovation[3] = np.clip(innovation[3], -0.00012, 0.00012)
+        innovation = np.clip(innovation, [-0.18, -0.018, -0.00045, -0.000012], [0.18, 0.018, 0.00045, 0.000012])
         s = self.covariance + measurement_noise
         gain = self.covariance @ np.linalg.inv(s)
         self.coeffs = self.coeffs + gain @ innovation
         identity = np.eye(4)
         self.covariance = (identity - gain) @ self.covariance @ (identity - gain).T + gain @ measurement_noise @ gain.T
         return self.coeffs
-

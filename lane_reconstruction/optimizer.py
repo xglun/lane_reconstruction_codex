@@ -29,7 +29,7 @@ class OnlineExtrinsicOptimizer:
     pitch_limit: float = np.deg2rad(1.2)
     roll_limit: float = np.deg2rad(0.8)
     grid_size: int = 3
-    smooth_gain: float = 0.35
+    smooth_gain: float = 0.18
     estimate: ExtrinsicEstimate = field(default_factory=ExtrinsicEstimate)
 
     def optimize(
@@ -46,8 +46,8 @@ class OnlineExtrinsicOptimizer:
 
         pitch_center = self.estimate.pitch
         roll_center = self.estimate.roll
-        pitch_span = max(self.pitch_limit * 0.35, np.deg2rad(0.18))
-        roll_span = max(self.roll_limit * 0.35, np.deg2rad(0.12))
+        pitch_span = max(self.pitch_limit * 0.22, np.deg2rad(0.12))
+        roll_span = max(self.roll_limit * 0.22, np.deg2rad(0.08))
         pitch_values = np.linspace(
             np.clip(pitch_center - pitch_span, -self.pitch_limit, self.pitch_limit),
             np.clip(pitch_center + pitch_span, -self.pitch_limit, self.pitch_limit),
@@ -86,7 +86,7 @@ class OnlineExtrinsicOptimizer:
             points = camera.back_project_to_ground(obs.uv_points)
             if len(points) < 8:
                 continue
-            points = points[(points[:, 0] >= 3.0) & (points[:, 0] <= 85.0) & (np.abs(points[:, 1]) <= 12.0)]
+            points = points[(points[:, 0] >= 3.0) & (points[:, 0] <= 80.0) & (np.abs(points[:, 1]) <= 12.0)]
             if len(points) < 8:
                 continue
             coeffs, fit_error = fit_callback(points)
@@ -121,8 +121,8 @@ class OnlineExtrinsicOptimizer:
 class LaneHistoryFusion:
     """利用定位把历史静态车道点转换到当前车体系并参与拟合。"""
 
-    max_frames: int = 12
-    max_age_sec: float = 1.2
+    max_frames: int = 8
+    max_age_sec: float = 0.8
     history: Deque[Tuple[EgoState, Dict[str, np.ndarray]]] = field(default_factory=deque)
 
     def add_current_points(self, ego_state: EgoState, lane_points: Dict[str, np.ndarray]) -> None:

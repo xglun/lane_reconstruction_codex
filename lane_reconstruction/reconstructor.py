@@ -20,7 +20,7 @@ class LaneReconstructor:
     """
 
     min_x: float = 3.0
-    max_x: float = 85.0
+    max_x: float = 80.0
     min_points: int = 8
     smoothing_base: float = 0.28
     extrinsic_update_interval: int = 3
@@ -126,23 +126,53 @@ class LaneReconstructor:
         return points[valid]
 
     def _fit_cubic(self, points: np.ndarray) -> tuple[np.ndarray, float]:
-        """拟合 y = c0 + c1*x + c2*x^2 + c3*x^3。"""
+        """鲁棒拟合 y = c0 + c1*x + c2*x^2 + c3*x^3。
+
+        远端像素点反投影到 BEV 后横向误差会被明显放大，所以这里使用
+        距离衰减权重、Huber 权重和高阶正则，避免三次项被少量远端噪声拉成 S 型。
+        """
 
         x = points[:, 0]
         y = points[:, 1]
-        x_scale = max(float(np.max(x)), 1.0)
-        xs = x / x_scale
-        weights = 1.0 / np.clip(0.25 + 0.015 * x, 0.25, 1.8)
-        high_to_low = np.polyfit(xs, y, deg=3, w=weights)
-        pred = np.polyval(high_to_low, xs)
+        x_scale = 80.0
+        xs = np.clip(x / x_scale, 0.0, 1.0)
+        design = np.column_stack((np.ones_like(xs), xs, xs**2, xs**3))
+        distance_sigma = np.clip(0.10 + 0.018 * x + 0.00045 * x**2, 0.12, 4.2)
+        weights = 1.0 / (distance_sigma**2)
+
+        # 正则项对应归一化多项式系数，主要压住 c2/c3 的无意义振荡。
+        regularization = np.diag([0.0, 0.015, 0.45, 4.5])
+        coeffs_norm = self._weighted_ridge(design, y, weights, regularization)
+        for _ in range(2):
+            residual = y - design @ coeffs_norm
+            robust = np.minimum(1.0, 0.45 / np.maximum(np.abs(residual), 1e-6))
+            coeffs_norm = self._weighted_ridge(design, y, weights * robust, regularization)
+
+        pred = design @ coeffs_norm
         fit_error = float(np.sqrt(np.mean((pred - y) ** 2)))
 
-        c3, c2, c1, c0 = high_to_low
         coeffs = np.array(
-            [c0, c1 / x_scale, c2 / (x_scale**2), c3 / (x_scale**3)],
+            [
+                coeffs_norm[0],
+                coeffs_norm[1] / x_scale,
+                coeffs_norm[2] / (x_scale**2),
+                coeffs_norm[3] / (x_scale**3),
+            ],
             dtype=float,
         )
         return coeffs, fit_error
+
+    @staticmethod
+    def _weighted_ridge(
+        design: np.ndarray,
+        y: np.ndarray,
+        weights: np.ndarray,
+        regularization: np.ndarray,
+    ) -> np.ndarray:
+        weighted_design = design * weights[:, None]
+        lhs = design.T @ weighted_design + regularization
+        rhs = design.T @ (weights * y)
+        return np.linalg.solve(lhs, rhs)
 
     def _score_quality(self, points: np.ndarray, fit_error: float) -> float:
         """根据点数、前视距离和拟合残差估计质量分。"""
@@ -191,9 +221,9 @@ class LaneReconstructor:
         """用车道线参数 Kalman 滤波替代简单 IIR 平滑。"""
 
         process_scale = 1.0 + min(abs(ego_state.steering_accel) * 5.0, 2.0)
-        process_noise = np.diag([0.006, 0.00008, 0.0000015, 0.00000003]) * process_scale
+        process_noise = np.diag([0.004, 0.000035, 0.00000035, 0.000000004]) * process_scale
         measurement_scale = 1.0 / max(quality, 0.08)
-        measurement_noise = np.diag([0.025, 0.0012, 0.00003, 0.0000007]) * measurement_scale
+        measurement_noise = np.diag([0.04, 0.0025, 0.00008, 0.0000025]) * measurement_scale
         lane_filter = self._filters.get(lane_id)
         if lane_filter is None:
             lane_filter = CubicKalmanFilter(coeffs=coeffs.copy())
