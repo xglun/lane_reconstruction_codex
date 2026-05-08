@@ -6,22 +6,37 @@ from typing import Dict, Iterable, List
 import numpy as np
 
 from .camera import CameraModel
+from .filters import CubicKalmanFilter
 from .models import EgoState, Lane3DParameters, LaneObservation
+from .optimizer import LaneHistoryFusion, OnlineExtrinsicOptimizer
 
 
 @dataclass
 class LaneReconstructor:
     """实时车道线重建器。
 
-    处理流程：2D 像素点地面反投影 -> 车体系三次曲线拟合 -> 系数时序稳定。
+    处理流程：在线动态外参估计 -> 2D 点地面反投影 -> 多帧静态融合
+    -> 平行约束曲线拟合 -> Kalman 稳定。
     """
 
     min_x: float = 3.0
     max_x: float = 85.0
     min_points: int = 8
     smoothing_base: float = 0.28
+    extrinsic_update_interval: int = 3
+    _frame_index: int = 0
     _last_coeffs: Dict[str, np.ndarray] = field(default_factory=dict)
     _last_quality: Dict[str, float] = field(default_factory=dict)
+    _filters: Dict[str, CubicKalmanFilter] = field(default_factory=dict)
+    _extrinsic_optimizer: OnlineExtrinsicOptimizer = field(default_factory=OnlineExtrinsicOptimizer)
+    _history_fusion: LaneHistoryFusion = field(default_factory=LaneHistoryFusion)
+
+    @property
+    def dynamic_extrinsic(self) -> tuple[float, float]:
+        """返回当前在线估计的 pitch/roll 外参偏移。"""
+
+        estimate = self._extrinsic_optimizer.estimate
+        return estimate.pitch, estimate.roll
 
     def process(
         self,
@@ -29,26 +44,47 @@ class LaneReconstructor:
         camera: CameraModel,
         ego_state: EgoState,
     ) -> List[Lane3DParameters]:
-        lanes: List[Lane3DParameters] = []
-        for obs in observations:
-            points = camera.back_project_to_ground(obs.uv_points)
+        obs_list = list(observations)
+        self._frame_index += 1
+        if self._frame_index % self.extrinsic_update_interval == 1:
+            optimized_camera, _ = self._extrinsic_optimizer.optimize(obs_list, camera, self._fit_cubic)
+        else:
+            estimate = self._extrinsic_optimizer.estimate
+            optimized_camera = camera.with_offsets(estimate.pitch, estimate.roll)
+        current_points: Dict[str, np.ndarray] = {}
+
+        for obs in obs_list:
+            points = optimized_camera.back_project_to_ground(obs.uv_points)
             points = self._filter_points(points)
             if len(points) < self.min_points:
                 continue
+            current_points[obs.lane_id] = points
 
+        fused_points = self._history_fusion.fused_points(ego_state, current_points)
+        measured_lanes: Dict[str, tuple[np.ndarray, float, np.ndarray]] = {}
+        for lane_id, points in fused_points.items():
+            points = self._filter_points(points)
+            if len(points) < self.min_points:
+                continue
             coeffs, fit_error = self._fit_cubic(points)
+            measured_lanes[lane_id] = (coeffs, fit_error, points)
+
+        measured_lanes = self._apply_parallel_constraint(measured_lanes)
+        lanes: List[Lane3DParameters] = []
+        for lane_id, (coeffs, fit_error, points) in measured_lanes.items():
             quality = self._score_quality(points, fit_error)
-            coeffs = self._stabilize(obs.lane_id, coeffs, quality, ego_state)
+            coeffs = self._kalman_update(lane_id, coeffs, quality, ego_state)
             x_range = (float(np.min(points[:, 0])), float(np.max(points[:, 0])))
             lanes.append(
                 Lane3DParameters(
-                    lane_id=obs.lane_id,
+                    lane_id=lane_id,
                     coeffs=coeffs,
                     quality=quality,
                     x_range=x_range,
                     point_count=len(points),
                 )
             )
+        self._history_fusion.add_current_points(ego_state, current_points)
         return lanes
 
     def _filter_points(self, points: np.ndarray) -> np.ndarray:
@@ -90,6 +126,60 @@ class LaneReconstructor:
         error_score = float(np.exp(-fit_error / 0.28))
         return float(np.clip(0.15 + 0.45 * count_score + 0.25 * range_score + 0.15 * error_score, 0.0, 1.0))
 
+    def _apply_parallel_constraint(
+        self,
+        measured_lanes: Dict[str, tuple[np.ndarray, float, np.ndarray]],
+    ) -> Dict[str, tuple[np.ndarray, float, np.ndarray]]:
+        """利用车道线通常平行的先验，统一高阶形状参数。"""
+
+        if len(measured_lanes) < 2:
+            return measured_lanes
+        lane_items = list(measured_lanes.items())
+        weights = np.array([max(len(points), 1) / max(fit_error, 0.03) for _, (_, fit_error, points) in lane_items])
+        shapes = np.array([coeffs[1:] for _, (coeffs, _, _) in lane_items])
+        common_shape = np.average(shapes, axis=0, weights=weights)
+
+        constrained: Dict[str, tuple[np.ndarray, float, np.ndarray]] = {}
+        for lane_id, (coeffs, fit_error, points) in measured_lanes.items():
+            blend = 0.22 if len(measured_lanes) >= 3 else 0.12
+            new_coeffs = coeffs.copy()
+            new_coeffs[1:] = (1.0 - blend) * coeffs[1:] + blend * common_shape
+            new_coeffs[0] = self._refit_c0(points, new_coeffs[1:])
+            constrained[lane_id] = (new_coeffs, fit_error, points)
+        return constrained
+
+    @staticmethod
+    def _refit_c0(points: np.ndarray, shape_coeffs: np.ndarray) -> float:
+        x = points[:, 0]
+        y = points[:, 1]
+        residual = y - shape_coeffs[0] * x - shape_coeffs[1] * x**2 - shape_coeffs[2] * x**3
+        return float(np.median(residual))
+
+    def _kalman_update(
+        self,
+        lane_id: str,
+        coeffs: np.ndarray,
+        quality: float,
+        ego_state: EgoState,
+    ) -> np.ndarray:
+        """用车道线参数 Kalman 滤波替代简单 IIR 平滑。"""
+
+        process_scale = 1.0 + min(abs(ego_state.steering_accel) * 5.0, 2.0)
+        process_noise = np.diag([0.006, 0.00008, 0.0000015, 0.00000003]) * process_scale
+        measurement_scale = 1.0 / max(quality, 0.08)
+        measurement_noise = np.diag([0.025, 0.0012, 0.00003, 0.0000007]) * measurement_scale
+        lane_filter = self._filters.get(lane_id)
+        if lane_filter is None:
+            lane_filter = CubicKalmanFilter(coeffs=coeffs.copy())
+            self._filters[lane_id] = lane_filter
+            return coeffs
+
+        lane_filter.predict(process_noise)
+        filtered = lane_filter.update(coeffs, measurement_noise)
+        self._last_coeffs[lane_id] = filtered
+        self._last_quality[lane_id] = quality
+        return filtered
+
     def _stabilize(
         self,
         lane_id: str,
@@ -116,4 +206,3 @@ class LaneReconstructor:
         self._last_coeffs[lane_id] = stabilized
         self._last_quality[lane_id] = quality
         return stabilized
-

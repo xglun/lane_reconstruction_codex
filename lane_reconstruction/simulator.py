@@ -23,6 +23,7 @@ class SimulationFrame:
     ego_state: EgoState
     observations: List[LaneObservation]
     truth_lanes: Dict[str, np.ndarray]
+    dynamic_extrinsic: Tuple[float, float]
 
 
 class LaneScenarioSimulator:
@@ -73,8 +74,9 @@ class LaneScenarioSimulator:
                 steering_accel=float(steering_accel),
             )
             truth_lanes = self._truth_lanes_body(x_global, ego_y, heading)
-            observations = self._make_observations(timestamp, truth_lanes)
-            yield SimulationFrame(ego, observations, truth_lanes)
+            dynamic_extrinsic = self._dynamic_extrinsic(timestamp)
+            observations = self._make_observations(timestamp, truth_lanes, dynamic_extrinsic)
+            yield SimulationFrame(ego, observations, truth_lanes, dynamic_extrinsic)
 
     def _ego_x(self, timestamp: float) -> float:
         return 16.0 * timestamp + 8.0 * np.sin(timestamp / 42.0)
@@ -131,12 +133,25 @@ class LaneScenarioSimulator:
             lanes[lane_id] = np.column_stack((body_x, body_y, np.zeros_like(body_x)))
         return lanes
 
-    def _make_observations(self, timestamp: float, truth_lanes: Dict[str, np.ndarray]) -> List[LaneObservation]:
+    def _dynamic_extrinsic(self, timestamp: float) -> Tuple[float, float]:
+        """模拟车辆行驶中由颠簸和车身姿态导致的动态 pitch/roll 外参抖动。"""
+
+        pitch = np.deg2rad(0.45 * np.sin(timestamp / 5.5) + 0.18 * np.sin(timestamp / 1.7))
+        roll = np.deg2rad(0.28 * np.sin(timestamp / 7.0) + 0.12 * np.sin(timestamp / 2.3))
+        return float(pitch), float(roll)
+
+    def _make_observations(
+        self,
+        timestamp: float,
+        truth_lanes: Dict[str, np.ndarray],
+        dynamic_extrinsic: Tuple[float, float],
+    ) -> List[LaneObservation]:
         observations: List[LaneObservation] = []
+        camera = self.camera.with_offsets(dynamic_extrinsic[0], dynamic_extrinsic[1])
         for lane_id, points_body in truth_lanes.items():
             if self._is_dropped(timestamp, lane_id):
                 continue
-            uv = self.camera.project_body_points(points_body)
+            uv = camera.project_body_points(points_body)
             valid = (
                 np.isfinite(uv).all(axis=1)
                 & (uv[:, 0] >= 0.0)

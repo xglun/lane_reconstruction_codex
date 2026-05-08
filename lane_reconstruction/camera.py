@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -14,6 +14,8 @@ class CameraModel:
     pitch_down_rad: float
     image_width: int
     image_height: int
+    yaw_rad: float = 0.0
+    roll_rad: float = 0.0
 
     @staticmethod
     def front_camera() -> "CameraModel":
@@ -46,11 +48,22 @@ class CameraModel:
         x_right = np.array([0.0, -1.0, 0.0])
         y_down = np.array([-np.sin(pitch), 0.0, -np.cos(pitch)])
         z_forward = np.array([np.cos(pitch), 0.0, -np.sin(pitch)])
-        return np.column_stack((x_right, y_down, z_forward))
+        base = np.column_stack((x_right, y_down, z_forward))
+        return self._body_rotation(self.roll_rad, 0.0, self.yaw_rad) @ base
 
     @property
     def body_to_camera_rotation(self) -> np.ndarray:
         return self.camera_to_body_rotation.T
+
+    def with_offsets(self, pitch_offset: float = 0.0, roll_offset: float = 0.0, yaw_offset: float = 0.0) -> "CameraModel":
+        """返回叠加动态外参偏移后的相机模型。"""
+
+        return replace(
+            self,
+            pitch_down_rad=self.pitch_down_rad + pitch_offset,
+            roll_rad=self.roll_rad + roll_offset,
+            yaw_rad=self.yaw_rad + yaw_offset,
+        )
 
     def project_body_points(self, points_body: np.ndarray) -> np.ndarray:
         """将车体系 3D 点投影为图像像素。"""
@@ -81,3 +94,15 @@ class CameraModel:
         scale[valid] = -self.position_body[2] / denom[valid]
         points = self.position_body + rays_body * scale[:, None]
         return points[np.isfinite(points).all(axis=1)]
+
+    @staticmethod
+    def _body_rotation(roll: float, pitch: float, yaw: float) -> np.ndarray:
+        """车体系小角度旋转矩阵，顺序为 yaw-pitch-roll。"""
+
+        cr, sr = np.cos(roll), np.sin(roll)
+        cp, sp = np.cos(pitch), np.sin(pitch)
+        cy, sy = np.cos(yaw), np.sin(yaw)
+        rx = np.array([[1.0, 0.0, 0.0], [0.0, cr, -sr], [0.0, sr, cr]])
+        ry = np.array([[cp, 0.0, sp], [0.0, 1.0, 0.0], [-sp, 0.0, cp]])
+        rz = np.array([[cy, -sy, 0.0], [sy, cy, 0.0], [0.0, 0.0, 1.0]])
+        return rz @ ry @ rx
