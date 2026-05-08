@@ -10,7 +10,7 @@ class CubicKalmanFilter:
     """车道线三次曲线参数 Kalman 滤波器。"""
 
     coeffs: np.ndarray
-    covariance: np.ndarray = field(default_factory=lambda: np.diag([0.25, 0.02, 0.001, 0.00002]))
+    covariance: np.ndarray = field(default_factory=lambda: np.diag([0.16, 0.01, 0.00035, 0.000006]))
 
     def predict(self, process_noise: np.ndarray) -> None:
         """静态车道线采用常值模型，预测阶段只增加过程噪声。"""
@@ -21,7 +21,7 @@ class CubicKalmanFilter:
         """使用观测曲线参数更新滤波状态。"""
 
         innovation = measurement - self.coeffs
-        innovation = np.clip(innovation, [-0.18, -0.018, -0.00045, -0.000012], [0.18, 0.018, 0.00045, 0.000012])
+        innovation = np.clip(innovation, [-0.10, -0.010, -0.00022, -0.000006], [0.10, 0.010, 0.00022, 0.000006])
         s = self.covariance + measurement_noise
         gain = self.covariance @ np.linalg.inv(s)
         self.coeffs = self.coeffs + gain @ innovation

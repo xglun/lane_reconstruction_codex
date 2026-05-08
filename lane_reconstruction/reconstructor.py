@@ -220,10 +220,10 @@ class LaneReconstructor:
     ) -> np.ndarray:
         """用车道线参数 Kalman 滤波替代简单 IIR 平滑。"""
 
-        process_scale = 1.0 + min(abs(ego_state.steering_accel) * 5.0, 2.0)
-        process_noise = np.diag([0.004, 0.000035, 0.00000035, 0.000000004]) * process_scale
+        process_scale = 1.0 + min(abs(ego_state.steering_accel) * 3.0, 1.2)
+        process_noise = np.diag([0.0012, 0.000012, 0.00000010, 0.0000000012]) * process_scale
         measurement_scale = 1.0 / max(quality, 0.08)
-        measurement_noise = np.diag([0.04, 0.0025, 0.00008, 0.0000025]) * measurement_scale
+        measurement_noise = np.diag([0.09, 0.006, 0.00018, 0.000006]) * measurement_scale
         lane_filter = self._filters.get(lane_id)
         if lane_filter is None:
             lane_filter = CubicKalmanFilter(coeffs=coeffs.copy())
