@@ -28,6 +28,7 @@ class LaneReconstructor:
     _last_coeffs: Dict[str, np.ndarray] = field(default_factory=dict)
     _last_quality: Dict[str, float] = field(default_factory=dict)
     _filters: Dict[str, CubicKalmanFilter] = field(default_factory=dict)
+    _filter_ego_states: Dict[str, EgoState] = field(default_factory=dict)
     _extrinsic_optimizer: OnlineExtrinsicOptimizer = field(default_factory=OnlineExtrinsicOptimizer)
     _history_fusion: LaneHistoryFusion = field(default_factory=LaneHistoryFusion)
 
@@ -228,13 +229,59 @@ class LaneReconstructor:
         if lane_filter is None:
             lane_filter = CubicKalmanFilter(coeffs=coeffs.copy())
             self._filters[lane_id] = lane_filter
+            self._filter_ego_states[lane_id] = ego_state
             return coeffs
 
+        previous_ego = self._filter_ego_states.get(lane_id)
+        if previous_ego is not None:
+            lane_filter.coeffs = self._motion_compensate_coeffs(lane_filter.coeffs, previous_ego, ego_state)
         lane_filter.predict(process_noise)
         filtered = lane_filter.update(coeffs, measurement_noise)
         self._last_coeffs[lane_id] = filtered
         self._last_quality[lane_id] = quality
+        self._filter_ego_states[lane_id] = ego_state
         return filtered
+
+    def _motion_compensate_coeffs(
+        self,
+        coeffs: np.ndarray,
+        previous_ego: EgoState,
+        current_ego: EgoState,
+    ) -> np.ndarray:
+        """把上一帧车体系下的静态车道线预测到当前车体系。
+
+        车道线是世界静态元素；车辆变道时，曲线在车体系下的 c0/c1 会快速变化。
+        若 Kalman 直接用常值模型预测，就会把车道线拖着随车走。
+        """
+
+        xs = np.linspace(self.min_x, self.max_x, 36)
+        ys = coeffs[0] + coeffs[1] * xs + coeffs[2] * xs**2 + coeffs[3] * xs**3
+        old_points = np.column_stack((xs, ys, np.zeros_like(xs)))
+        world_points = self._body_to_world(old_points, previous_ego)
+        current_points = self._world_to_body(world_points, current_ego)
+        current_points = self._filter_points(current_points)
+        if len(current_points) < self.min_points:
+            return coeffs
+        compensated, _ = self._fit_cubic(current_points)
+        return compensated
+
+    @staticmethod
+    def _body_to_world(points: np.ndarray, ego_state: EgoState) -> np.ndarray:
+        cos_h = np.cos(ego_state.heading)
+        sin_h = np.sin(ego_state.heading)
+        x = ego_state.x + cos_h * points[:, 0] - sin_h * points[:, 1]
+        y = ego_state.y + sin_h * points[:, 0] + cos_h * points[:, 1]
+        return np.column_stack((x, y, points[:, 2]))
+
+    @staticmethod
+    def _world_to_body(points: np.ndarray, ego_state: EgoState) -> np.ndarray:
+        cos_h = np.cos(ego_state.heading)
+        sin_h = np.sin(ego_state.heading)
+        dx = points[:, 0] - ego_state.x
+        dy = points[:, 1] - ego_state.y
+        x = cos_h * dx + sin_h * dy
+        y = -sin_h * dx + cos_h * dy
+        return np.column_stack((x, y, points[:, 2]))
 
     def _stabilize(
         self,
